@@ -1,0 +1,90 @@
+# Fork CI: builds the Iron watch app (PBW) for all platforms.
+# - Every push to main and every pull request: PBW uploaded as a workflow artifact.
+# - Tags starting with "v" (e.g. v1.6.0-tuxfoo.1): PBW also attached to a GitHub release.
+# Pebble apps aren't signed, so no secrets are needed.
+name: Build watch app
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PEBBLE_TOOL_VERSION: "5.3.0"
+  PEBBLE_SDK_VERSION: "4.44"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        id: python
+        with:
+          python-version: "3.12"
+
+      - name: Install pebble-tool
+        run: python -m pip install "pebble-tool==${PEBBLE_TOOL_VERSION}" uv
+
+      - name: Cache Pebble SDK
+        uses: actions/cache@v6
+        with:
+          path: ~/.local/share/pebble-sdk
+          # The SDK's Python env points at this exact Python install, so key on its version too.
+          key: pebble-sdk-${{ env.PEBBLE_SDK_VERSION }}-tool-${{ env.PEBBLE_TOOL_VERSION }}-py${{ steps.python.outputs.python-version }}-${{ runner.os }}
+
+      - name: Install Pebble SDK
+        run: |
+          # "pebble sdk list" also lists SDKs available to download, so check the folder instead.
+          if [ -d "$HOME/.local/share/pebble-sdk/SDKs/${PEBBLE_SDK_VERSION}" ]; then
+            pebble sdk activate "$PEBBLE_SDK_VERSION"
+          else
+            yes | pebble sdk install "$PEBBLE_SDK_VERSION"
+          fi
+
+      - name: Build watch app
+        run: |
+          # Upstream keeps build/ in git; stale generated files there (e.g. message_keys.auto.h)
+          # can survive an incremental build, so always build from scratch.
+          rm -rf build .lock-waf_*
+          pebble build
+
+      - name: Name the PBW
+        id: pbw
+        run: |
+          name="iron-watch-tuxfoo-${GITHUB_REF_NAME//\//-}-${GITHUB_SHA::7}.pbw"
+          cp build/*.pbw "$name"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.pbw.outputs.name }}
+          path: ${{ steps.pbw.outputs.name }}
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          merge-multiple: true
+
+      - uses: softprops/action-gh-release@v3
+        with:
+          files: "*.pbw"
+          generate_release_notes: true
