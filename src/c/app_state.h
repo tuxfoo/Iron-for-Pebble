@@ -79,6 +79,7 @@ typedef enum {
 #define PK_TELEMETRY_DATA_BASE 71 // Uses keys 71..78 (up to 8 x 256B = 2048B)
 #define PK_SESSION_STATE 79
 #define PK_OFFLINE_SESSION 80
+#define PK_HR_INTERVAL 81
 
 #if defined(PBL_PLATFORM_EMERY) || defined(PBL_PLATFORM_GABBRO) || defined(PBL_PLATFORM_FLINT)
 #define IRON_OFFLINE_BUFFER_ENABLED 1
@@ -190,4 +191,4 @@ static inline bool app_is_numeric_string(const char *str) {
     return true;
 }
 
-#define APP_VERSION_STR "v1.5.0"
+#define APP_VERSION_STR "v1.8.0"

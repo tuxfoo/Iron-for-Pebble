@@ -4,7 +4,7 @@
 #include "../ui/ui_marquee.h"
 #include "../ui/ui_color_picker.h"
 #include "../ui/ui_mic_visualizer.h"
-#include "../ui/ui_graph_layer.h"
+#include "../ui/ui_mid_layer.h"
 #include "../sensor/health_monitor.h"
 #include "telemetry_buffer.h"
 #include "comm_service.h"
@@ -106,11 +106,12 @@ static char *s_time_sec_buf = NULL;
 static char *s_dist_buf = NULL;
 static char *s_hr_buf = NULL;
 static char *s_step_buf = NULL;
-static TextLayer *s_dist_layer = NULL;
-static TextLayer *s_hr_layer = NULL;
-static TextLayer *s_step_layer = NULL;
 static uint8_t *s_app_state_ptr = NULL;
-static bool *s_is_paused_ptr = NULL;
+static bool s_is_auto_paused = false;
+
+bool comm_service_is_auto_paused(void) {
+    return s_is_auto_paused;
+}
 static bool *s_is_long_workout_ptr = NULL;
 static ActivityType *s_current_activity_ptr = NULL;
 static bool s_map_open_requested = false;
@@ -130,6 +131,12 @@ static bool s_offline_session_in_flight = false;
 static bool s_telemetry_syncing_backlog = false;
 static bool s_peer_supports_telemetry_batch = false;
 static uint8_t s_flush_fail_streak = 0;
+static time_t s_last_attach_probe_ts = 0;
+static bool s_waking_phone = false;
+static bool s_wake_up_acked = false;
+static uint8_t s_wake_attempts = 0;
+static AppTimer *s_wake_timer = NULL;
+static AppTimer *s_wake_nudge_timer = NULL;
 static AppTimer *s_telemetry_flush_timer = NULL;
 static uint8_t s_telemetry_tx_buf[TELEMETRY_BATCH_HEADER_SIZE + TELEMETRY_MAX_SAMPLES_PER_PACKET * sizeof(TelemetrySlot)];
 
@@ -308,8 +315,7 @@ void comm_service_clear_map_open_request(void) { s_map_open_requested = false; }
 void comm_service_set_ui_buffers(
     char *time_hour_buf, char *time_min_buf, char *time_sec_buf,
     char *dist_buf, char *hr_buf, char *step_buf,
-    TextLayer *dist_layer, TextLayer *hr_layer, TextLayer *step_layer,
-    uint8_t *app_state_ptr, bool *is_paused_ptr, bool *is_long_workout_ptr,
+    uint8_t *app_state_ptr, bool *is_long_workout_ptr,
     ActivityType *current_activity_ptr
 ) {
     s_time_hour_buf = time_hour_buf;
@@ -318,11 +324,7 @@ void comm_service_set_ui_buffers(
     s_dist_buf = dist_buf;
     s_hr_buf = hr_buf;
     s_step_buf = step_buf;
-    s_dist_layer = dist_layer;
-    s_hr_layer = hr_layer;
-    s_step_layer = step_layer;
     s_app_state_ptr = app_state_ptr;
-    s_is_paused_ptr = is_paused_ptr;
     s_is_long_workout_ptr = is_long_workout_ptr;
     s_current_activity_ptr = current_activity_ptr;
 }
@@ -352,13 +354,13 @@ static void send_pending_button_event_internal(void) {
         }
     }
 
-    if (s_pending_button_retry_count < 10) {
+    if (s_pending_button_retry_count < 40) {
         s_pending_button_retry_count++;
         if (s_button_retry_timer) {
             app_timer_cancel(s_button_retry_timer);
             s_button_retry_timer = NULL;
         }
-        s_button_retry_timer = app_timer_register(150, button_retry_timer_callback, NULL);
+        s_button_retry_timer = app_timer_register(200, button_retry_timer_callback, NULL);
     } else {
         s_pending_button_event = EVENT_NONE;
         s_pending_button_retry_count = 0;
@@ -447,14 +449,43 @@ static void schedule_telemetry_flush(uint32_t delay_ms) {
     s_telemetry_flush_timer = app_timer_register(delay_ms, telemetry_flush_timer_callback, NULL);
 }
 
-static void try_flush_telemetry_internal(void) {
-    bool has_completed_offline = (s_offline_meta.completed_pending_sync != 0);
-    if (!s_peer_supports_telemetry_batch && !has_completed_offline) return;
+static void try_send_offline_attach_probe(void) {
+    if (!s_offline_meta.active || s_offline_meta.completed_pending_sync) return;
     if (!s_bt_connected) return;
     if (s_telemetry_in_flight_count > 0 || s_offline_session_in_flight) return;
-    // Do not flush a still-active local offline workout until the user saves/finishes it,
-    // so Android doesn't treat partial chunks as a completed backfill mid-workout.
-    if (s_offline_meta.active && !has_completed_offline) return;
+    if (s_pending_button_event != EVENT_NONE || s_map_transfer_in_progress) return;
+
+    s_offline_meta.active_duration_sec = s_current_elapsed_seconds;
+    s_offline_meta.total_steps = s_local_workout_steps;
+
+    DictionaryIterator *iter;
+    AppMessageResult res = app_message_outbox_begin(&iter);
+    if (res != APP_MSG_OK) return;
+
+    uint8_t session_buf[OFFLINE_SESSION_PACKET_SIZE];
+    encode_offline_session_packet(session_buf);
+    dict_write_data(iter, MESSAGE_KEY_KEY_OFFLINE_SESSION, session_buf, sizeof(session_buf));
+
+    s_offline_session_in_flight = true;
+    s_last_attach_probe_ts = time(NULL);
+    res = app_message_outbox_send();
+    if (res != APP_MSG_OK) {
+        s_offline_session_in_flight = false;
+    }
+}
+
+static void try_flush_telemetry_internal(void) {
+    bool has_completed_offline = (s_offline_meta.completed_pending_sync != 0);
+    if (!s_bt_connected) return;
+    if (s_telemetry_in_flight_count > 0 || s_offline_session_in_flight) return;
+    // While a local offline workout is still active, send a lightweight attach probe
+    // (KEY_OFFLINE_SESSION with ACTIVE/PAUSED) so Android can wake up and attach mid-workout
+    // instead of flushing raw telemetry chunks prematurely.
+    if (s_offline_meta.active && !has_completed_offline) {
+        try_send_offline_attach_probe();
+        return;
+    }
+    if (!s_peer_supports_telemetry_batch && !has_completed_offline) return;
 
     uint16_t buf_count = telemetry_buffer_count();
     if (buf_count == 0 && !has_completed_offline) return;
@@ -547,6 +578,12 @@ void comm_service_record_health_sample(const HealthMonitorSample *sample) {
             }
         }
         s_telemetry_syncing_backlog = true;
+        // If BT is connected while running a local offline workout, periodically probe Android
+        // (every 15s) to wake it up and attach mid-workout.
+        if (s_bt_connected && s_telemetry_in_flight_count == 0 && !s_offline_session_in_flight &&
+            (time(NULL) - s_last_attach_probe_ts) >= 15) {
+            try_send_offline_attach_probe();
+        }
         return;
     }
 
@@ -568,7 +605,7 @@ void comm_service_record_health_sample(const HealthMonitorSample *sample) {
     }
 
     if (pending == 0) return;
-    if (pending > 5) {
+    if (pending >= 15) {
         s_telemetry_syncing_backlog = true;
     }
 
@@ -590,13 +627,17 @@ void comm_service_record_pause_tick(void) {
 static void bt_connection_handler(bool connected) {
     s_bt_connected = connected;
     if (!connected) {
+        comm_service_cancel_phone_wakeup();
         s_link_lost = true;
     } else {
         s_link_lost = false;
         s_flush_fail_streak = 0;
+        s_last_attach_probe_ts = 0;
         s_last_rx_time = time(NULL);
         comm_service_request_sync();
-        if (telemetry_buffer_count() > 0 || s_offline_meta.completed_pending_sync) {
+        if (s_offline_meta.active && !s_offline_meta.completed_pending_sync) {
+            schedule_telemetry_flush(600);
+        } else if (telemetry_buffer_count() > 0 || s_offline_meta.completed_pending_sync) {
             s_telemetry_syncing_backlog = true;
             schedule_telemetry_flush(500);
         }
@@ -691,7 +732,6 @@ void comm_service_save_local_offline_session(void) {
     comm_service_format_time_to_buffers(s_offline_meta.active_duration_sec);
     if (s_dist_buf) {
         snprintf(s_dist_buf, 16, "OFFLINE");
-        if (s_dist_layer) text_layer_set_text(s_dist_layer, s_dist_buf);
     }
     if (s_hr_buf) {
         uint8_t avg_hr = (s_offline_meta.hr_count > 0)
@@ -702,11 +742,9 @@ void comm_service_save_local_offline_session(void) {
         } else {
             snprintf(s_hr_buf, 16, "-- bpm");
         }
-        if (s_hr_layer) text_layer_set_text(s_hr_layer, s_hr_buf);
     }
     if (s_step_buf) {
         snprintf(s_step_buf, 16, "%d stp", (int)s_offline_meta.total_steps);
-        if (s_step_layer) text_layer_set_text(s_step_layer, s_step_buf);
     }
 
     // Persist immediately so closing the app never loses the finished workout
@@ -740,6 +778,64 @@ void comm_service_discard_local_offline_session(void) {
     if (persist_exists(PK_SESSION_STATE)) {
         persist_delete(PK_SESSION_STATE);
     }
+}
+
+static void wake_nudge_timer_callback(void *context) {
+    s_wake_nudge_timer = NULL;
+    if (!s_waking_phone || !s_bt_connected) return;
+    if (!s_app_state_ptr || *s_app_state_ptr != 1) return;
+    // Transport ACK arrived for UP, but Android hasn't replied with state yet -> send harmless sync nudge
+    comm_service_request_sync();
+}
+
+static void phone_wake_timer_callback(void *context) {
+    s_wake_timer = NULL;
+    if (s_wake_nudge_timer) {
+        app_timer_cancel(s_wake_nudge_timer);
+        s_wake_nudge_timer = NULL;
+    }
+    if (!s_waking_phone) return;
+    // Overall wakeup deadline (~8s) reached without Android state reply -> unlock offline start
+    s_waking_phone = false;
+    s_wake_up_acked = false;
+    s_wake_attempts = 0;
+    if (s_app_state_ptr && *s_app_state_ptr == 1) {
+        s_link_lost = true;
+    }
+    if (s_ui_update_cb) s_ui_update_cb();
+}
+
+void comm_service_begin_phone_wakeup(void) {
+    comm_service_cancel_phone_wakeup();
+    if (!s_bt_connected) {
+        // BT physically disconnected -> no phone nearby, allow immediate offline start
+        s_link_lost = true;
+        return;
+    }
+    // BT is connected: prioritize waking Android with progressive backoff retries
+    // (400/800/1200/1500ms) plus a harmless CMD=5 nudge if transport ACK arrives without state reply.
+    s_waking_phone = true;
+    s_wake_up_acked = false;
+    s_wake_attempts = 1;
+    s_wake_timer = app_timer_register(8000, phone_wake_timer_callback, NULL);
+}
+
+void comm_service_cancel_phone_wakeup(void) {
+    if (s_wake_timer) {
+        app_timer_cancel(s_wake_timer);
+        s_wake_timer = NULL;
+    }
+    if (s_wake_nudge_timer) {
+        app_timer_cancel(s_wake_nudge_timer);
+        s_wake_nudge_timer = NULL;
+    }
+    s_waking_phone = false;
+    s_wake_up_acked = false;
+    s_wake_attempts = 0;
+}
+
+bool comm_service_is_waking_phone(void) {
+    return s_waking_phone;
 }
 
 int32_t comm_service_get_local_workout_steps(void) {
@@ -850,7 +946,6 @@ void comm_service_restore_session_state(void) {
 #endif
 
     if (s_app_state_ptr) *s_app_state_ptr = 3;
-    if (s_is_paused_ptr) *s_is_paused_ptr = false;
 }
 #else
 void comm_service_record_health_sample(const HealthMonitorSample *sample) {
@@ -880,6 +975,9 @@ void comm_service_finish_local_offline_session(void) {}
 void comm_service_save_local_offline_session(void) {}
 void comm_service_discard_local_offline_session(void) {}
 void comm_service_record_pause_tick(void) {}
+void comm_service_begin_phone_wakeup(void) {}
+void comm_service_cancel_phone_wakeup(void) {}
+bool comm_service_is_waking_phone(void) { return false; }
 #endif
 
 static AppTimer *s_sync_retry_timer = NULL;
@@ -976,11 +1074,13 @@ static void inbox_received_callback(DictionaryIterator *iterator, void *context)
 
 #if IRON_OFFLINE_BUFFER_ENABLED
     bool was_offline = comm_service_is_offline();
+    bool was_waking = s_waking_phone;
+    comm_service_cancel_phone_wakeup();
     s_bt_connected = true;
     s_link_lost = false;
     s_flush_fail_streak = 0;
     s_last_rx_time = time(NULL);
-    if (was_offline) {
+    if (was_offline || was_waking) {
         should_update_ui = true;
         if ((telemetry_buffer_count() > 0 || s_offline_meta.completed_pending_sync) &&
             s_telemetry_in_flight_count == 0 && !s_offline_session_in_flight) {
@@ -1003,13 +1103,27 @@ static void inbox_received_callback(DictionaryIterator *iterator, void *context)
             (s_offline_meta.active || (s_offline_meta.completed_pending_sync && prev_state == 6));
         if (guard_android_idle) {
             t_state = NULL;
+        } else if (s_offline_meta.active && !s_offline_meta.completed_pending_sync &&
+                   (new_state == 3 || new_state == 4)) {
+            // Android側が途中合流(Attach)に成功して ACTIVE(3) / PAUSED(4) を返してきた!
+            // ローカル単独モードを解除し、前半の心拍・歩数バッファをオンライン同期で流し込む
+            s_offline_meta.active = 0;
+            persist_offline_session_meta();
+            s_peer_supports_telemetry_batch = true;
+            if (telemetry_buffer_count() > 0 && s_telemetry_in_flight_count == 0) {
+                s_telemetry_syncing_backlog = true;
+                schedule_telemetry_flush(300);
+            }
+            should_update_ui = true;
         }
     }
 #endif
     if (t_state && s_app_state_ptr) {
         uint8_t prev_state = *s_app_state_ptr;
         uint8_t new_state = (uint8_t)app_get_int_from_tuple(t_state);
-        if (s_is_paused_ptr) *s_is_paused_ptr = (new_state != 3);
+        if (new_state != 4) {
+            s_is_auto_paused = false;
+        }
         if (prev_state != new_state) {
             *s_app_state_ptr = new_state;
             if (new_state == 1 || new_state == 2) {
@@ -1030,6 +1144,7 @@ static void inbox_received_callback(DictionaryIterator *iterator, void *context)
             }
 #if IRON_OFFLINE_BUFFER_ENABLED
             else if (new_state == 3) {
+                s_last_rx_time = time(NULL);
                 if (prev_state == 0 || prev_state == 1 || prev_state == 2) {
                     uint32_t end_ts = telemetry_buffer_get_end_ts();
                     uint32_t now_ts = (uint32_t)time(NULL);
@@ -1044,8 +1159,18 @@ static void inbox_received_callback(DictionaryIterator *iterator, void *context)
                     }
                 }
                 comm_service_save_session_state();
-            } else if (persist_exists(PK_SESSION_STATE)) {
-                persist_delete(PK_SESSION_STATE);
+            } else {
+                if (persist_exists(PK_SESSION_STATE)) {
+                    persist_delete(PK_SESSION_STATE);
+                }
+                // オンライン一時停止・終了時に残っている数秒分の通常バッファは、
+                // ハザード帯を出さずにバックグラウンドで静かに送信する
+                if ((new_state == 4 || new_state == 5) &&
+                    s_bt_connected && !s_link_lost &&
+                    telemetry_buffer_count() > 0 &&
+                    s_telemetry_in_flight_count == 0 && s_telemetry_flush_timer == NULL) {
+                    schedule_telemetry_flush(300);
+                }
             }
 #endif
             should_update_ui = true;
@@ -1082,9 +1207,8 @@ static void inbox_received_callback(DictionaryIterator *iterator, void *context)
             if (raw && strlen(raw) >= 5 && s_time_min_buf && s_time_sec_buf) {
                 uint32_t rx_sec = parse_formatted_time(raw);
                 uint8_t state = s_app_state_ptr ? *s_app_state_ptr : 0;
-                bool is_paused = s_is_paused_ptr ? *s_is_paused_ptr : false;
                 
-                if (state == 3 && !is_paused) {
+                if (state == 3) {
                     // 計測中：ウォッチ側RTCで毎秒ジャストに自律カウントアップするため、
                     // スマホからのパケットによるジッター（ゆらぎ）を遮断する。
                     // 誤差が2秒以上ある場合（リセット、スキップ、長時間のドリフト）のみ同期補正
@@ -1105,7 +1229,7 @@ static void inbox_received_callback(DictionaryIterator *iterator, void *context)
         else if (t->key == MESSAGE_KEY_DISTANCE) {
             if (s_dist_buf && t->type == TUPLE_CSTRING && t->length > 0) {
                 snprintf(s_dist_buf, 16, "%s", t->value->cstring);
-                if (s_dist_layer) text_layer_set_text(s_dist_layer, s_dist_buf);
+                should_update_ui = true;
             }
         }
         else if (t->key == KEY_STEPS) {
@@ -1120,13 +1244,13 @@ static void inbox_received_callback(DictionaryIterator *iterator, void *context)
                     if (ds >= 10000) snprintf(s_step_buf, 16, "%d.%dK", ds / 1000, (ds % 1000) / 100);
                     else snprintf(s_step_buf, 16, "%d", ds);
                 }
-                if (s_step_layer) text_layer_set_text(s_step_layer, s_step_buf);
+                should_update_ui = true;
             }
         }
         else if (t->key == KEY_HR && health_monitor_has_hr_sensor()) {
             if (s_hr_buf && t->type == TUPLE_CSTRING && t->length > 0) {
                 snprintf(s_hr_buf, 16, "%s", t->value->cstring);
-                if (s_hr_layer) text_layer_set_text(s_hr_layer, s_hr_buf);
+                should_update_ui = true;
             }
         }
         else if (t->key == MESSAGE_KEY_GRAPH_DATA) {
@@ -1237,6 +1361,20 @@ static void inbox_received_callback(DictionaryIterator *iterator, void *context)
         } else if (received_cmd == 22) {
             trigger_sunshine_theme();
             if (!display_msg) display_msg = "HR TOO LOW!";
+        } else if (received_cmd == 23) {
+            s_is_auto_paused = true;
+            cancel_vibe_chain();
+            vibes_short_pulse();
+            if (!display_msg) display_msg = "AUTO PAUSED";
+        } else if (received_cmd == 24) {
+            s_is_auto_paused = false;
+            cancel_vibe_chain();
+            vibes_double_pulse();
+            if (!display_msg) display_msg = "AUTO RESUMED";
+        } else if (received_cmd == 25) {
+            cancel_vibe_chain();
+            vibes_double_pulse();
+            if (!display_msg) display_msg = "Still paused? :)";
         } else if (received_cmd == 30) {
             ui_mic_visualizer_start(NULL);
         } else if (received_cmd == 31) {
@@ -1310,6 +1448,14 @@ static void outbox_sent_callback(DictionaryIterator *iterator, void *context) {
     if (was_offline && s_ui_update_cb) {
         s_ui_update_cb();
     }
+    if (s_waking_phone && iterator && dict_find(iterator, MESSAGE_KEY_KEY_EVENT)) {
+        // Initial UP button event reached the phone transport; do not send duplicate UP events,
+        // but schedule a harmless CMD=5 nudge in 2.5s in case Android cold-start drops/delays reply.
+        s_wake_up_acked = true;
+        if (!s_wake_nudge_timer) {
+            s_wake_nudge_timer = app_timer_register(2500, wake_nudge_timer_callback, NULL);
+        }
+    }
 #endif
     if (s_pending_button_event != EVENT_NONE) {
         send_pending_button_event_internal();
@@ -1320,10 +1466,39 @@ static void outbox_failed_callback(DictionaryIterator *iterator, AppMessageResul
     APP_LOG(APP_LOG_LEVEL_WARNING, "Outbox send failed: %d", (int)reason);
 #if IRON_OFFLINE_BUFFER_ENABLED
     if (reason == APP_MSG_NOT_CONNECTED || reason == APP_MSG_SEND_TIMEOUT || reason == APP_MSG_SEND_REJECTED) {
-        bool was_offline = comm_service_is_offline();
-        s_link_lost = true;
-        if (!was_offline && s_ui_update_cb) {
-            s_ui_update_cb();
+        if (s_flush_fail_streak < 10) s_flush_fail_streak++;
+        bool in_online_workout = (s_app_state_ptr && *s_app_state_ptr >= 3 && !s_offline_meta.active);
+        // オンライン計測中・一時停止中の一瞬の通信衝突(1回のタイムアウト)でハザード帯がチラつくのを防ぐ
+        bool should_mark_lost = (reason == APP_MSG_NOT_CONNECTED) || !in_online_workout || (s_flush_fail_streak >= 2);
+        if (should_mark_lost) {
+            bool was_offline = comm_service_is_offline();
+            s_link_lost = true;
+            if (!was_offline && s_ui_update_cb) {
+                s_ui_update_cb();
+            }
+        }
+    }
+    // If UP button failed/NACKed while waking a sleeping or freshly-updated Android app,
+    // retry up to 4 times with progressive backoff (400/800/1200/1500ms): fast wakeup on
+    // normal sleep while still surviving rapid NACK bursts after app updates.
+    bool scheduled_spaced_wake_retry = false;
+    if (s_waking_phone && !s_wake_up_acked && s_bt_connected &&
+        s_app_state_ptr && *s_app_state_ptr == 1 &&
+        iterator && dict_find(iterator, MESSAGE_KEY_KEY_EVENT)) {
+        static const uint32_t WAKE_RETRY_DELAYS_MS[4] = { 400, 800, 1200, 1500 };
+        if (s_wake_attempts < 5) {
+            uint8_t idx = (s_wake_attempts > 0) ? (uint8_t)(s_wake_attempts - 1) : 0;
+            if (idx >= 4) idx = 3;
+            uint32_t delay_ms = WAKE_RETRY_DELAYS_MS[idx];
+            s_wake_attempts++;
+            s_pending_button_event = EVENT_BUTTON_UP_CLICK;
+            s_pending_button_retry_count = 0;
+            if (s_button_retry_timer) {
+                app_timer_cancel(s_button_retry_timer);
+                s_button_retry_timer = NULL;
+            }
+            s_button_retry_timer = app_timer_register(delay_ms, button_retry_timer_callback, NULL);
+            scheduled_spaced_wake_retry = true;
         }
     }
     bool failed_telemetry = (s_telemetry_in_flight_count > 0 && iterator && dict_find(iterator, MESSAGE_KEY_KEY_TELEMETRY_BATCH));
@@ -1332,22 +1507,27 @@ static void outbox_failed_callback(DictionaryIterator *iterator, AppMessageResul
         // Keep buffered data & completed offline meta intact for retry when connection recovers
         s_telemetry_in_flight_count = 0;
         s_offline_session_in_flight = false;
-        if (s_flush_fail_streak < 10) s_flush_fail_streak++;
         if (telemetry_buffer_count() > 0 || s_offline_meta.completed_pending_sync) {
-            s_telemetry_syncing_backlog = true;
+            if (telemetry_buffer_count() >= 15 || s_offline_meta.completed_pending_sync || s_link_lost) {
+                s_telemetry_syncing_backlog = true;
+            }
             if (s_bt_connected) {
                 schedule_telemetry_flush(next_flush_retry_delay_ms());
             }
         }
     }
 #endif
-    if (s_pending_button_event != EVENT_NONE && s_pending_button_retry_count < 10) {
+#if IRON_OFFLINE_BUFFER_ENABLED
+    if (!scheduled_spaced_wake_retry && s_pending_button_event != EVENT_NONE && s_pending_button_retry_count < 40) {
+#else
+    if (s_pending_button_event != EVENT_NONE && s_pending_button_retry_count < 40) {
+#endif
         s_pending_button_retry_count++;
         if (s_button_retry_timer) {
             app_timer_cancel(s_button_retry_timer);
             s_button_retry_timer = NULL;
         }
-        s_button_retry_timer = app_timer_register(150, button_retry_timer_callback, NULL);
+        s_button_retry_timer = app_timer_register(200, button_retry_timer_callback, NULL);
     }
 }
 
@@ -1387,6 +1567,7 @@ void comm_service_init(CommServiceUIUpdateCallback ui_update_cb, CommServiceGrap
 void comm_service_deinit(void) {
     cancel_vibe_chain();
 #if IRON_OFFLINE_BUFFER_ENABLED
+    comm_service_cancel_phone_wakeup();
     connection_service_unsubscribe();
     if (s_telemetry_flush_timer) {
         app_timer_cancel(s_telemetry_flush_timer);

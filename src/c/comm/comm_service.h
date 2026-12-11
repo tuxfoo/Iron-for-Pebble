@@ -36,8 +36,7 @@ void comm_service_format_time_to_buffers(uint32_t total_sec);
 void comm_service_set_ui_buffers(
     char *time_hour_buf, char *time_min_buf, char *time_sec_buf,
     char *dist_buf, char *hr_buf, char *step_buf,
-    TextLayer *dist_layer, TextLayer *hr_layer, TextLayer *step_layer,
-    uint8_t *app_state_ptr, bool *is_paused_ptr, bool *is_long_workout_ptr,
+    uint8_t *app_state_ptr, bool *is_long_workout_ptr,
     ActivityType *current_activity_ptr
 );
 
@@ -60,3 +59,7 @@ void comm_service_finish_local_offline_session(void);
 void comm_service_save_local_offline_session(void);
 void comm_service_discard_local_offline_session(void);
 void comm_service_record_pause_tick(void);
+void comm_service_begin_phone_wakeup(void);
+void comm_service_cancel_phone_wakeup(void);
+bool comm_service_is_waking_phone(void);
+bool comm_service_is_auto_paused(void);
